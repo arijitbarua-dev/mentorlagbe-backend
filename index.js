@@ -32,6 +32,13 @@ app.get('/', (req, res) => {
   res.send('Hello World!');
 });
 
+// users api
+app.get('/users', async (req, res) => {
+  const cursor = userCollection.find({});
+  const result = await cursor.toArray();
+  res.send(result);
+})
+
 app.listen(port, () => {
   console.log(`Example app listening on port ${port}`);
 });
