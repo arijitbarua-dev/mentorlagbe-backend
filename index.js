@@ -243,6 +243,27 @@ app.patch('/applications/:id/status', async (req, res) => {
   }
 });
 
+// Delete/cancel a pending application
+app.delete('/applications/:id', async (req, res) => {
+  try {
+    const { id } = req.params;
+    if (!ObjectId.isValid(id)) {
+      return res.status(404).json({ ok: false, message: 'Application not found.' });
+    }
+    const result = await applicationCollection.deleteOne({
+      _id: new ObjectId(id),
+      status: 'pending',
+    });
+    if (result.deletedCount === 0) {
+      return res.status(404).json({ ok: false, message: 'Pending application not found.' });
+    }
+    res.json({ ok: true });
+  } catch (err) {
+    console.error('Error deleting application:', err);
+    res.status(500).json({ ok: false, message: 'Failed to cancel application.' });
+  }
+});
+
 app.listen(port, () => {
   console.log(`Example app listening on port ${port}`);
 });
