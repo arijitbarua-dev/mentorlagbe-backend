@@ -215,7 +215,33 @@ app.post('/applications', async (req, res) => {
   }
 });
 
+// Update application status (pending | accepted | rejected)
+app.patch('/applications/:id/status', async (req, res) => {
+  try {
+    const { id } = req.params;
+    const { status } = req.body ?? {};
+    if (!ObjectId.isValid(id)) {
+      return res.status(404).json({ ok: false, message: 'Application not found.' });
+    }
+    if (!ALLOWED_APPLICATION_STATUSES.has(status)) {
+      return res.status(400).json({ ok: false, message: 'Invalid application status.' });
+    }
 
+    const result = await applicationCollection.findOneAndUpdate(
+      { _id: new ObjectId(id) },
+      { $set: { status, updatedAt: new Date().toISOString() } },
+      { returnDocument: 'after' }
+    );
+
+    if (!result) {
+      return res.status(404).json({ ok: false, message: 'Application not found.' });
+    }
+    res.json({ ok: true, data: serializeTution(result) });
+  } catch (err) {
+    console.error('Error updating application status:', err);
+    res.status(500).json({ ok: false, message: 'Failed to update application status.' });
+  }
+});
 
 app.listen(port, () => {
   console.log(`Example app listening on port ${port}`);
