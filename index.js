@@ -28,8 +28,10 @@ const connectedClient = await connectToMongoDB();
 const database = connectedClient.db("MentorLagbe");
 const userCollection = database.collection("user");
 const tutionCollection = database.collection("tutions");
+const applicationCollection = database.collection("applications");
 
 const ALLOWED_STATUSES = new Set(["pending", "approved", "rejected"]);
+const ALLOWED_APPLICATION_STATUSES = new Set(["pending", "accepted", "rejected"]);
 
 function serializeTution(doc) {
   if (!doc) return null;
@@ -164,6 +166,52 @@ app.patch('/tutions/:id/status', async (req, res) => {
   } catch (err) {
     console.error('Error updating tution status:', err);
     res.status(500).json({ ok: false, message: 'Failed to update tuition status.' });
+  }
+});
+
+// Create a new student application (defaults to pending)
+app.post('/applications', async (req, res) => {
+  try {
+    const body = req.body ?? {};
+    const tuitionId = String(body.tuitionId ?? '').trim();
+    const studentEmail = String(body.studentEmail ?? '').trim().toLowerCase();
+
+    if (!tuitionId || !studentEmail) {
+      return res.status(400).json({ ok: false, message: 'tuitionId and studentEmail are required.' });
+    }
+
+    const existing = await applicationCollection.findOne({ tuitionId, studentEmail });
+    if (existing) {
+      return res.status(409).json({ ok: false, message: 'You have already applied to this tuition.' });
+    }
+
+    const doc = {
+      tuitionId,
+      tuitionTitle: String(body.tuitionTitle ?? '').trim(),
+      subject: String(body.subject ?? '').trim(),
+      classLevel: String(body.classLevel ?? '').trim(),
+      monthlyFee: Number(body.monthlyFee ?? 0),
+      tutorName: String(body.tutorName ?? 'Verified Tutor').trim(),
+      tutorEmail: String(body.tutorEmail ?? '').trim().toLowerCase(),
+      studentName: String(body.studentName ?? 'Student').trim(),
+      studentEmail,
+      studentPhone: String(body.studentPhone ?? '').trim(),
+      studentCollege: String(body.studentCollege ?? '').trim(),
+      preferredSchedule: String(body.preferredSchedule ?? 'Flexible').trim(),
+      studentNote: String(body.studentNote ?? '').trim(),
+      status: 'pending',
+      appliedAt: new Date().toISOString(),
+    };
+
+    const result = await applicationCollection.insertOne(doc);
+    res.status(201).json({
+      ok: true,
+      id: result.insertedId.toString(),
+      data: serializeTution({ ...doc, _id: result.insertedId }),
+    });
+  } catch (err) {
+    console.error('Error creating application:', err);
+    res.status(500).json({ ok: false, message: 'Failed to submit application.' });
   }
 });
 
