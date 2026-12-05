@@ -2,6 +2,7 @@ import express from 'express';
 import cors from 'cors';
 import 'dotenv/config';
 import { MongoClient, ObjectId } from 'mongodb';
+import Stripe from 'stripe';
 
 const app = express();
 const port = process.env.PORT;
@@ -29,6 +30,10 @@ const database = connectedClient.db("MentorLagbe");
 const userCollection = database.collection("user");
 const tutionCollection = database.collection("tutions");
 const applicationCollection = database.collection("applications");
+// const paymentCollection = database.collection("payments");
+
+// const stripe = new Stripe(process.env.STRIPE_SECRET_KEY);
+// const CLIENT_URL = (process.env.CLIENT_URL).replace(/\/+$/, '');
 
 const ALLOWED_STATUSES = new Set(["pending", "approved", "rejected"]);
 const ALLOWED_APPLICATION_STATUSES = new Set(["pending", "accepted", "rejected"]);
@@ -166,6 +171,29 @@ app.patch('/tutions/:id/status', async (req, res) => {
   } catch (err) {
     console.error('Error updating tution status:', err);
     res.status(500).json({ ok: false, message: 'Failed to update tuition status.' });
+  }
+});
+
+// List applications (optionally filtered by tutor or student email)
+app.get('/applications', async (req, res) => {
+  try {
+    const tutorEmail = typeof req.query.tutorEmail === 'string' ? req.query.tutorEmail.trim().toLowerCase() : '';
+    const studentEmail = typeof req.query.studentEmail === 'string' ? req.query.studentEmail.trim().toLowerCase() : '';
+    const status = typeof req.query.status === 'string' ? req.query.status : '';
+
+    const filter = {};
+    if (tutorEmail) filter.tutorEmail = tutorEmail;
+    if (studentEmail) filter.studentEmail = studentEmail;
+    if (ALLOWED_APPLICATION_STATUSES.has(status)) filter.status = status;
+
+    const docs = await applicationCollection
+      .find(filter)
+      .sort({ appliedAt: -1 })
+      .toArray();
+    res.json({ ok: true, data: docs.map(serializeTution) });
+  } catch (err) {
+    console.error('Error fetching applications:', err);
+    res.status(500).json({ ok: false, message: 'Failed to fetch applications.' });
   }
 });
 
