@@ -377,6 +377,127 @@ app.post('/payments/checkout', async (req, res) => {
   }
 });
 
+// Verify a completed Checkout Session, record the payment and submit the application
+app.get('/payments/session/:id', async (req, res) => {
+  try {
+    const { id } = req.params;
+    if (!id || !id.startsWith('cs_')) {
+      return res.status(400).json({ ok: false, message: 'Invalid payment session.' });
+    }
+
+    const session = await stripe.checkout.sessions.retrieve(id, {
+      expand: ['payment_intent'],
+    });
+
+    if (session.payment_status !== 'paid') {
+      return res.json({ ok: true, data: { status: 'unpaid' } });
+    }
+
+    const meta = session.metadata ?? {};
+    const tuitionId = String(meta.tuitionId ?? '');
+    const studentEmail = String(meta.studentEmail ?? session.customer_details?.email ?? '').trim().toLowerCase();
+    const studentName = String(meta.studentName ?? session.customer_details?.name ?? '').trim();
+
+    let tuitionDoc = null;
+    if (tuitionId && ObjectId.isValid(tuitionId)) {
+      tuitionDoc = await tutionCollection.findOne({ _id: new ObjectId(tuitionId) });
+    }
+
+    // Card details for the receipt (best effort)
+    let cardBrand = '';
+    let cardLast4 = '';
+    try {
+      const paymentIntent = session.payment_intent;
+      if (paymentIntent && typeof paymentIntent === 'object') {
+        const latestCharge = paymentIntent.latest_charge;
+        const charge =
+          typeof latestCharge === 'object'
+            ? latestCharge
+            : latestCharge
+              ? await stripe.charges.retrieve(latestCharge)
+              : null;
+        const card = charge?.payment_method_details?.card;
+        cardBrand = String(card?.brand ?? '');
+        cardLast4 = String(card?.last4 ?? '');
+      }
+    } catch {
+      // Card details are optional — ignore failures.
+    }
+
+    const paidAt = new Date().toISOString();
+    const transactionId =
+      (typeof session.payment_intent === 'string'
+        ? session.payment_intent
+        : session.payment_intent?.id) || session.id;
+
+    await paymentCollection.updateOne(
+      { sessionId: session.id },
+      {
+        $set: {
+          sessionId: session.id,
+          paymentIntentId: transactionId,
+          tuitionId,
+          tuitionTitle: String(meta.tuitionTitle ?? tuitionDoc?.title ?? ''),
+          studentEmail,
+          studentName,
+          amount: Number(session.amount_total ?? 0),
+          currency: String(session.currency ?? 'bdt'),
+          status: 'succeeded',
+          cardBrand,
+          cardLast4,
+          paidAt,
+          updatedAt: paidAt,
+        },
+        $setOnInsert: { createdAt: paidAt },
+      },
+      { upsert: true }
+    );
+
+    // Payment replaces manual approval: submit the application as accepted
+    if (tuitionDoc && studentEmail) {
+      const existing = await applicationCollection.findOne({ tuitionId, studentEmail });
+      if (!existing) {
+        await applicationCollection.insertOne({
+          tuitionId,
+          tuitionTitle: String(tuitionDoc.title ?? ''),
+          subject: String(tuitionDoc.subject ?? ''),
+          classLevel: String(tuitionDoc.classLevel ?? ''),
+          monthlyFee: Number(tuitionDoc.monthlyFee ?? 0),
+          tutorName: String(tuitionDoc.tutorName ?? 'Verified Tutor'),
+          tutorEmail: String(tuitionDoc.tutorEmail ?? '').toLowerCase(),
+          studentName: studentName || 'Student',
+          studentEmail,
+          studentPhone: String(meta.studentPhone ?? ''),
+          studentCollege: '',
+          preferredSchedule: String(tuitionDoc.timing ?? 'Flexible'),
+          studentNote: '',
+          status: 'accepted',
+          paymentSessionId: session.id,
+          appliedAt: paidAt,
+        });
+      }
+    }
+
+    res.json({
+      ok: true,
+      data: {
+        status: 'paid',
+        tuitionTitle: String(meta.tuitionTitle ?? tuitionDoc?.title ?? ''),
+        amount: Number(session.amount_total ?? 0),
+        currency: String(session.currency ?? 'bdt'),
+        transactionId,
+        paidAt,
+        cardBrand,
+        cardLast4,
+        studentName,
+      },
+    });
+  } catch (err) {
+    console.error('Error verifying payment session:', err);
+    res.status(500).json({ ok: false, message: 'We could not verify this payment.' });
+  }
+});
+
 app.listen(port, () => {
   console.log(`Example app listening on port ${port}`);
 });
