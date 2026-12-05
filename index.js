@@ -30,10 +30,10 @@ const database = connectedClient.db("MentorLagbe");
 const userCollection = database.collection("user");
 const tutionCollection = database.collection("tutions");
 const applicationCollection = database.collection("applications");
-// const paymentCollection = database.collection("payments");
+const paymentCollection = database.collection("payments");
 
-// const stripe = new Stripe(process.env.STRIPE_SECRET_KEY);
-// const CLIENT_URL = (process.env.CLIENT_URL).replace(/\/+$/, '');
+const stripe = new Stripe(process.env.STRIPE_SECRET_KEY);
+const CLIENT_URL = (process.env.CLIENT_URL).replace(/\/+$/, '');
 
 const ALLOWED_STATUSES = new Set(["pending", "approved", "rejected"]);
 const ALLOWED_APPLICATION_STATUSES = new Set(["pending", "accepted", "rejected"]);
@@ -289,6 +289,91 @@ app.delete('/applications/:id', async (req, res) => {
   } catch (err) {
     console.error('Error deleting application:', err);
     res.status(500).json({ ok: false, message: 'Failed to cancel application.' });
+  }
+});
+
+// Create a Stripe Checkout Session for a tuition application
+app.post('/payments/checkout', async (req, res) => {
+  try {
+    const body = req.body ?? {};
+    const tuitionId = String(body.tuitionId ?? '').trim();
+    const studentEmail = String(body.studentEmail ?? '').trim().toLowerCase();
+    const studentName = String(body.studentName ?? '').trim();
+
+    if (!tuitionId || !studentEmail) {
+      return res.status(400).json({ ok: false, message: 'tuitionId and studentEmail are required.' });
+    }
+    if (!ObjectId.isValid(tuitionId)) {
+      return res.status(404).json({ ok: false, message: 'Tuition not found.' });
+    }
+
+    const tuition = await tutionCollection.findOne({ _id: new ObjectId(tuitionId) });
+    if (!tuition) {
+      return res.status(404).json({ ok: false, message: 'Tuition not found.' });
+    }
+    if (tuition.approvalStatus !== 'approved') {
+      return res.status(400).json({ ok: false, message: 'This tuition is not open for applications yet.' });
+    }
+
+    const existing = await applicationCollection.findOne({ tuitionId, studentEmail });
+    if (existing) {
+      return res.status(409).json({ ok: false, message: 'You have already applied to this tuition.' });
+    }
+
+    const amount = Math.round(Number(tuition.monthlyFee ?? 0) * 100);
+    if (!Number.isFinite(amount) || amount <= 0) {
+      return res.status(400).json({ ok: false, message: 'This tuition has no payable fee set.' });
+    }
+
+    const session = await stripe.checkout.sessions.create({
+      mode: 'payment',
+      line_items: [
+        {
+          price_data: {
+            currency: 'bdt',
+            unit_amount: amount,
+            product_data: {
+              name: tuition.title || 'Tuition application',
+              description: `${tuition.subject} • ${tuition.classLevel} — monthly fee`,
+            },
+          },
+          quantity: 1,
+        },
+      ],
+      success_url: `${CLIENT_URL}/payment/success?session_id={CHECKOUT_SESSION_ID}`,
+      cancel_url: `${CLIENT_URL}/payment/cancel`,
+      customer_email: studentEmail,
+      metadata: {
+        tuitionId,
+        tuitionTitle: String(tuition.title ?? ''),
+        studentEmail,
+        studentName,
+      },
+    });
+
+    await paymentCollection.updateOne(
+      { sessionId: session.id },
+      {
+        $set: {
+          sessionId: session.id,
+          tuitionId,
+          tuitionTitle: String(tuition.title ?? ''),
+          studentEmail,
+          studentName,
+          amount,
+          currency: 'bdt',
+          status: 'pending',
+          updatedAt: new Date().toISOString(),
+        },
+        $setOnInsert: { createdAt: new Date().toISOString() },
+      },
+      { upsert: true }
+    );
+
+    res.status(201).json({ ok: true, id: session.id, url: session.url });
+  } catch (err) {
+    console.error('Error creating checkout session:', err);
+    res.status(500).json({ ok: false, message: 'Could not start checkout.' });
   }
 });
 
