@@ -697,7 +697,94 @@ app.get('/payments', async (req, res) => {
   }
 });
 
+// List a student's bookmarked tuition ids
+app.get('/bookmarks', async (req, res) => {
+  try {
+    const studentEmail = String(req.query.studentEmail ?? '').trim().toLowerCase();
+    if (!studentEmail) {
+      return res.status(400).json({ ok: false, message: 'studentEmail is required.' });
+    }
 
+    const docs = await bookmarkCollection
+      .find({ studentEmail })
+      .sort({ createdAt: -1 })
+      .toArray();
+    res.json({
+      ok: true,
+      data: docs.map((doc) => ({
+        id: doc._id.toString(),
+        tuitionId: String(doc.tuitionId ?? ''),
+      })),
+    });
+  } catch (err) {
+    console.error('Error fetching bookmarks:', err);
+    res.status(500).json({ ok: false, message: 'Failed to fetch bookmarks.' });
+  }
+});
+
+// Bookmark a tuition (free students: up to 5; Pro students: unlimited)
+app.post('/bookmarks', async (req, res) => {
+  try {
+    const body = req.body ?? {};
+    const studentEmail = String(body.studentEmail ?? '').trim().toLowerCase();
+    const tuitionId = String(body.tuitionId ?? '').trim();
+
+    if (!studentEmail || !tuitionId) {
+      return res.status(400).json({ ok: false, message: 'studentEmail and tuitionId are required.' });
+    }
+    if (!ObjectId.isValid(tuitionId)) {
+      return res.status(404).json({ ok: false, message: 'Tuition not found.' });
+    }
+    const tuition = await tutionCollection.findOne({ _id: new ObjectId(tuitionId) });
+    if (!tuition) {
+      return res.status(404).json({ ok: false, message: 'Tuition not found.' });
+    }
+
+    const existing = await bookmarkCollection.findOne({ studentEmail, tuitionId });
+    if (existing) {
+      return res.json({ ok: true, id: existing._id.toString(), already: true });
+    }
+
+    const student = await findUserByEmail(studentEmail);
+    if (student?.plan !== 'pro') {
+      const count = await bookmarkCollection.countDocuments({ studentEmail });
+      if (count >= FREE_STUDENT_BOOKMARK_LIMIT) {
+        return res.status(403).json({
+          ok: false,
+          message: `Free students can bookmark up to ${FREE_STUDENT_BOOKMARK_LIMIT} tuitions. Upgrade to Pro for unlimited bookmarks.`,
+        });
+      }
+    }
+
+    const result = await bookmarkCollection.insertOne({
+      studentEmail,
+      tuitionId,
+      tuitionTitle: String(tuition.title ?? ''),
+      createdAt: new Date().toISOString(),
+    });
+    res.status(201).json({ ok: true, id: result.insertedId.toString() });
+  } catch (err) {
+    console.error('Error adding bookmark:', err);
+    res.status(500).json({ ok: false, message: 'Failed to save bookmark.' });
+  }
+});
+
+// Remove a bookmark
+app.delete('/bookmarks/:tuitionId', async (req, res) => {
+  try {
+    const { tuitionId } = req.params;
+    const studentEmail = String(req.query.studentEmail ?? '').trim().toLowerCase();
+    if (!studentEmail || !tuitionId) {
+      return res.status(400).json({ ok: false, message: 'studentEmail and tuitionId are required.' });
+    }
+
+    const result = await bookmarkCollection.deleteOne({ studentEmail, tuitionId });
+    res.json({ ok: true, deleted: result.deletedCount > 0 });
+  } catch (err) {
+    console.error('Error removing bookmark:', err);
+    res.status(500).json({ ok: false, message: 'Failed to remove bookmark.' });
+  }
+});
 
 app.listen(port, () => {
   console.log(`Example app listening on port ${port}`);
