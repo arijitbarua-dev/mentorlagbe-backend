@@ -98,6 +98,59 @@ app.get('/', (req, res) => {
   res.send('Hello World!');
 });
 
+// Auth middleware: resolves the bearer token to the user in `req.user`.
+const verifyToken = async (req, res, next) => {
+  try {
+    const authHeader = req.headers.authorization;
+    const token = authHeader ? authHeader.split(' ')[1] : null;
+    if (!token) {
+      return res.status(401).send({ status: 401, message: "Unauthorized" });
+    }
+
+    const session = await sessionCollection.findOne({ token });
+    if (!session) {
+      return res.status(401).send({ status: 401, message: "Unauthorized" });
+    }
+
+    // Expired sessions are not valid credentials.
+    if (session.expiresAt && new Date(session.expiresAt).getTime() < Date.now()) {
+      return res.status(401).send({ status: 401, message: "Session expired" });
+    }
+
+    const user = await findUserByIdentity(session.userId, null);
+    if (!user) {
+      return res.status(401).send({ status: 401, message: "Unauthorized" });
+    }
+
+    req.user = user;
+    next();
+  } catch (err) {
+    console.error(err);
+    res.status(500).send({ status: 500, message: "Authentication failed" });
+  }
+}
+
+const verifyStudent = (req, res, next) => {
+  if (getEffectiveRole(req.user) !== 'student') {
+    return res.status(403).send({ status: 403, message: 'Forbidden: Students only' });
+  }
+  next();
+};
+
+const verifyTutor = (req, res, next) => {
+  if (getEffectiveRole(req.user) !== 'tutor') {
+    return res.status(403).send({ status: 403, message: 'Forbidden: Tutors only' });
+  }
+  next();
+};
+
+const verifyAdmin = (req, res, next) => {
+  if (getEffectiveRole(req.user) !== 'admin') {
+    return res.status(403).send({ status: 403, message: 'Forbidden: Admins only' });
+  }
+  next();
+};
+
 // List registered users from Better Auth `user` collection
 app.get('/users', myLogger, verifyToken, verifyAdmin, async (req, res) => {
   try {
