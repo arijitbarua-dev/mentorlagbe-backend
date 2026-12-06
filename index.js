@@ -646,6 +646,59 @@ app.get('/payments/session/:id', async (req, res) => {
   }
 });
 
+
+// List all Stripe payments for the admin dashboard (joined with user name/role)
+app.get('/payments', async (req, res) => {
+  try {
+    const docs = await paymentCollection.find({}).sort({ createdAt: -1 }).toArray();
+
+    const users = await userCollection
+      .find({}, { projection: { name: 1, email: 1, role: 1, accountType: 1 } })
+      .toArray();
+    const userByEmail = new Map(
+      users.map((u) => [String(u.email ?? '').toLowerCase(), u])
+    );
+
+    const data = docs.map((doc) => {
+      const type = doc.type === 'plan' ? 'plan' : 'tuition';
+      const email = String(doc.userEmail || doc.studentEmail || '').toLowerCase();
+      const user = userByEmail.get(email);
+      const rawRole = doc.userRole || user?.role || 'student';
+      const role =
+        user?.accountType === 'admin' || rawRole === 'admin'
+          ? 'admin'
+          : rawRole === 'tutor'
+            ? 'tutor'
+            : 'student';
+      const status =
+        doc.status === 'succeeded' || doc.status === 'refunded' || doc.status === 'failed'
+          ? doc.status
+          : 'pending';
+
+      return {
+        id: doc._id.toString(),
+        type,
+        planName: type === 'plan' ? String(doc.planName || 'Pro Monthly') : 'Tuition Fee',
+        amount: Number(doc.amount ?? 0),
+        currency: String(doc.currency || 'bdt'),
+        status,
+        transactionId: String(doc.paymentIntentId || doc.sessionId || ''),
+        email: user?.email || email,
+        userName: user?.name || String(doc.userName || doc.studentName || 'User'),
+        role,
+        date: String(doc.paidAt || doc.updatedAt || doc.createdAt || new Date().toISOString()),
+      };
+    });
+
+    res.json({ ok: true, data });
+  } catch (err) {
+    console.error('Error fetching payments:', err);
+    res.status(500).json({ ok: false, message: 'Failed to fetch payments.' });
+  }
+});
+
+
+
 app.listen(port, () => {
   console.log(`Example app listening on port ${port}`);
 });
