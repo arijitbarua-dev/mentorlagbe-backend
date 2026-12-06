@@ -11,6 +11,11 @@ const port = process.env.PORT;
 app.use(express.json());
 app.use(cors());
 
+const myLogger = (req, res, next) => {
+  console.log("Now hitting api", req.url, req.headers)
+  next();
+}
+
 // MongoDB
 const client = new MongoClient(process.env.MONGODB_URL);
 
@@ -28,6 +33,7 @@ export async function connectToMongoDB() {
 const connectedClient = await connectToMongoDB();
 const database = connectedClient.db("MentorLagbe");
 const userCollection = database.collection("user");
+const sessionCollection = database.collection("session");
 const tutionCollection = database.collection("tutions");
 const applicationCollection = database.collection("applications");
 const paymentCollection = database.collection("payments");
@@ -40,7 +46,8 @@ const ALLOWED_STATUSES = new Set(["pending", "approved", "rejected"]);
 const ALLOWED_APPLICATION_STATUSES = new Set(["pending", "accepted", "rejected"]);
 
 // Plan limits: free accounts are capped, "pro" accounts are unlimited.
-const PRO_PLAN_AMOUNT = 49900; // BDT 499.00 in Stripe's smallest unit
+const PRO_STUDENT_AMOUNT = 1000; // $10.00 USD in cents
+const PRO_TUTOR_AMOUNT = 1500;   // $15.00 USD in cents
 const FREE_TUTOR_TUITION_LIMIT = 2;
 const FREE_STUDENT_BOOKMARK_LIMIT = 5;
 
@@ -57,6 +64,27 @@ async function findUserByEmail(email) {
   });
 }
 
+/** Lookup a Better Auth `user` document by userId (ObjectId/string) or email. */
+async function findUserByIdentity(userId, email) {
+  if (userId) {
+    const strId = String(userId);
+    if (ObjectId.isValid(strId)) {
+      const byObjId = await userCollection.findOne({ _id: new ObjectId(strId) });
+      if (byObjId) return byObjId;
+    }
+    const byId = await userCollection.findOne({ id: strId });
+    if (byId) return byId;
+  }
+  if (email) return findUserByEmail(email);
+  return null;
+}
+
+function getEffectiveRole(user) {
+  if (!user) return 'student';
+  if (user.accountType === 'admin') return 'admin';
+  return String(user.role || user.accountType || 'student').toLowerCase();
+}
+
 function serializeTution(doc) {
   if (!doc) return null;
   return {
@@ -71,7 +99,7 @@ app.get('/', (req, res) => {
 });
 
 // List registered users from Better Auth `user` collection
-app.get('/users', async (req, res) => {
+app.get('/users', myLogger, verifyToken, verifyAdmin, async (req, res) => {
   try {
     const docs = await userCollection
       .find({}, { projection: { name: 1, email: 1, role: 1, accountType: 1, plan: 1, school: 1, createdAt: 1 } })
@@ -96,7 +124,7 @@ app.get('/users', async (req, res) => {
 });
 
 // Create a new tuition post (defaults to pending approval)
-app.post('/tutions', async (req, res) => {
+app.post('/tutions', myLogger, verifyToken, verifyTutor, async (req, res) => {
   try {
     const body = req.body ?? {};
     const doc = {
@@ -182,7 +210,7 @@ app.get('/tutions/:id', async (req, res) => {
 });
 
 // Update tuition approval status (pending | approved | rejected)
-app.patch('/tutions/:id/status', async (req, res) => {
+app.patch('/tutions/:id/status', myLogger, verifyToken, verifyAdmin, async (req, res) => {
   try {
     const { id } = req.params;
     const { approvalStatus } = req.body ?? {};
@@ -210,7 +238,7 @@ app.patch('/tutions/:id/status', async (req, res) => {
 });
 
 // List applications (optionally filtered by tutor or student email)
-app.get('/applications', async (req, res) => {
+app.get('/applications', myLogger, verifyToken, async (req, res) => {
   try {
     const tutorEmail = typeof req.query.tutorEmail === 'string' ? req.query.tutorEmail.trim().toLowerCase() : '';
     const studentEmail = typeof req.query.studentEmail === 'string' ? req.query.studentEmail.trim().toLowerCase() : '';
@@ -233,7 +261,7 @@ app.get('/applications', async (req, res) => {
 });
 
 // Create a new student application (defaults to pending)
-app.post('/applications', async (req, res) => {
+app.post('/applications', myLogger, verifyToken, verifyStudent, async (req, res) => {
   try {
     const body = req.body ?? {};
     const tuitionId = String(body.tuitionId ?? '').trim();
@@ -279,7 +307,7 @@ app.post('/applications', async (req, res) => {
 });
 
 // Update application status (pending | accepted | rejected)
-app.patch('/applications/:id/status', async (req, res) => {
+app.patch('/applications/:id/status', myLogger, verifyToken, verifyTutor, async (req, res) => {
   try {
     const { id } = req.params;
     const { status } = req.body ?? {};
@@ -307,7 +335,7 @@ app.patch('/applications/:id/status', async (req, res) => {
 });
 
 // Delete/cancel a pending application
-app.delete('/applications/:id', async (req, res) => {
+app.delete('/applications/:id', myLogger, verifyToken, verifyStudent, async (req, res) => {
   try {
     const { id } = req.params;
     if (!ObjectId.isValid(id)) {
@@ -328,7 +356,7 @@ app.delete('/applications/:id', async (req, res) => {
 });
 
 // Create a Stripe Checkout Session for a tuition application
-app.post('/payments/checkout', async (req, res) => {
+app.post('/payments/checkout', myLogger, verifyToken, verifyStudent, async (req, res) => {
   try {
     const body = req.body ?? {};
     const tuitionId = String(body.tuitionId ?? '').trim();
@@ -415,7 +443,7 @@ app.post('/payments/checkout', async (req, res) => {
 });
 
 // Create a Stripe Checkout Session for the Pro plan (students & tutors only)
-app.post('/payments/plan/checkout', async (req, res) => {
+app.post('/payments/plan/checkout', myLogger, verifyToken, async (req, res) => {
   try {
     const body = req.body ?? {};
     const userEmail = String(body.userEmail ?? '').trim().toLowerCase();
@@ -434,16 +462,21 @@ app.post('/payments/plan/checkout', async (req, res) => {
       return res.status(409).json({ ok: false, message: 'You already have a Pro plan.' });
     }
 
+    const unitAmount = userRole === 'tutor' ? PRO_TUTOR_AMOUNT : PRO_STUDENT_AMOUNT;
+    const planLabel = userRole === 'tutor' ? 'Pro Tutor Plan' : 'Pro Student Plan';
+
     const session = await stripe.checkout.sessions.create({
       mode: 'payment',
       line_items: [
         {
           price_data: {
-            currency: 'bdt',
-            unit_amount: PRO_PLAN_AMOUNT,
+            currency: 'usd',
+            unit_amount: unitAmount,
             product_data: {
-              name: 'MentorLagbe Pro Plan',
-              description: 'Unlimited tuition posts & bookmarks — monthly',
+              name: `MentorLagbe ${planLabel}`,
+              description: userRole === 'tutor'
+                ? 'Unlimited tuition posts & featured placement — monthly ($15)'
+                : 'Unlimited applications, bookmarks & priority badge — monthly ($10)',
             },
           },
           quantity: 1,
@@ -454,7 +487,7 @@ app.post('/payments/plan/checkout', async (req, res) => {
       customer_email: userEmail,
       metadata: {
         type: 'plan',
-        planName: 'Pro Monthly',
+        planName: planLabel,
         userEmail,
         userName,
         userRole,
@@ -467,12 +500,12 @@ app.post('/payments/plan/checkout', async (req, res) => {
         $set: {
           sessionId: session.id,
           type: 'plan',
-          planName: 'Pro Monthly',
+          planName: planLabel,
           userEmail,
           userName,
           userRole,
-          amount: PRO_PLAN_AMOUNT,
-          currency: 'bdt',
+          amount: unitAmount,
+          currency: 'usd',
           status: 'pending',
           updatedAt: new Date().toISOString(),
         },
@@ -648,7 +681,7 @@ app.get('/payments/session/:id', async (req, res) => {
 
 
 // List all Stripe payments for the admin dashboard (joined with user name/role)
-app.get('/payments', async (req, res) => {
+app.get('/payments', myLogger, verifyToken, verifyAdmin, async (req, res) => {
   try {
     const docs = await paymentCollection.find({}).sort({ createdAt: -1 }).toArray();
 
@@ -698,7 +731,7 @@ app.get('/payments', async (req, res) => {
 });
 
 // List a student's bookmarked tuition ids
-app.get('/bookmarks', async (req, res) => {
+app.get('/bookmarks', myLogger, verifyToken, verifyStudent, async (req, res) => {
   try {
     const studentEmail = String(req.query.studentEmail ?? '').trim().toLowerCase();
     if (!studentEmail) {
@@ -723,7 +756,7 @@ app.get('/bookmarks', async (req, res) => {
 });
 
 // Bookmark a tuition (free students: up to 5; Pro students: unlimited)
-app.post('/bookmarks', async (req, res) => {
+app.post('/bookmarks', myLogger, verifyToken, verifyStudent, async (req, res) => {
   try {
     const body = req.body ?? {};
     const studentEmail = String(body.studentEmail ?? '').trim().toLowerCase();
@@ -770,7 +803,7 @@ app.post('/bookmarks', async (req, res) => {
 });
 
 // Remove a bookmark
-app.delete('/bookmarks/:tuitionId', async (req, res) => {
+app.delete('/bookmarks/:tuitionId', myLogger, verifyToken, verifyStudent, async (req, res) => {
   try {
     const { tuitionId } = req.params;
     const studentEmail = String(req.query.studentEmail ?? '').trim().toLowerCase();
