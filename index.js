@@ -31,12 +31,31 @@ const userCollection = database.collection("user");
 const tutionCollection = database.collection("tutions");
 const applicationCollection = database.collection("applications");
 const paymentCollection = database.collection("payments");
+const bookmarkCollection = database.collection("bookmarks");
 
 const stripe = new Stripe(process.env.STRIPE_SECRET_KEY);
 const CLIENT_URL = (process.env.CLIENT_URL).replace(/\/+$/, '');
 
 const ALLOWED_STATUSES = new Set(["pending", "approved", "rejected"]);
 const ALLOWED_APPLICATION_STATUSES = new Set(["pending", "accepted", "rejected"]);
+
+// Plan limits: free accounts are capped, "pro" accounts are unlimited.
+const PRO_PLAN_AMOUNT = 49900; // BDT 499.00 in Stripe's smallest unit
+const FREE_TUTOR_TUITION_LIMIT = 2;
+const FREE_STUDENT_BOOKMARK_LIMIT = 5;
+
+function escapeRegex(value) {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+/** Case-insensitive lookup of a Better Auth `user` document by email. */
+async function findUserByEmail(email) {
+  const trimmed = String(email ?? '').trim();
+  if (!trimmed) return null;
+  return userCollection.findOne({
+    email: { $regex: `^${escapeRegex(trimmed)}$`, $options: 'i' },
+  });
+}
 
 function serializeTution(doc) {
   if (!doc) return null;
@@ -102,6 +121,22 @@ app.post('/tutions', async (req, res) => {
       isActive: true,
       createdAt: new Date().toISOString(),
     };
+
+    // Free tutors can post up to 2 tuitions; Pro tutors are unlimited.
+    if (doc.tutorEmail) {
+      const tutor = await findUserByEmail(doc.tutorEmail);
+      if (tutor?.plan !== 'pro') {
+        const posted = await tutionCollection.countDocuments({
+          tutorEmail: { $regex: `^${escapeRegex(doc.tutorEmail)}$`, $options: 'i' },
+        });
+        if (posted >= FREE_TUTOR_TUITION_LIMIT) {
+          return res.status(403).json({
+            ok: false,
+            message: `Free tutors can post up to ${FREE_TUTOR_TUITION_LIMIT} tuitions. Upgrade to Pro for unlimited tuition posts.`,
+          });
+        }
+      }
+    }
 
     const result = await tutionCollection.insertOne(doc);
     res.status(201).json({
@@ -344,6 +379,7 @@ app.post('/payments/checkout', async (req, res) => {
       cancel_url: `${CLIENT_URL}/payment/cancel`,
       customer_email: studentEmail,
       metadata: {
+        type: 'tuition',
         tuitionId,
         tuitionTitle: String(tuition.title ?? ''),
         studentEmail,
@@ -356,6 +392,7 @@ app.post('/payments/checkout', async (req, res) => {
       {
         $set: {
           sessionId: session.id,
+          type: 'tuition',
           tuitionId,
           tuitionTitle: String(tuition.title ?? ''),
           studentEmail,
@@ -377,6 +414,80 @@ app.post('/payments/checkout', async (req, res) => {
   }
 });
 
+// Create a Stripe Checkout Session for the Pro plan (students & tutors only)
+app.post('/payments/plan/checkout', async (req, res) => {
+  try {
+    const body = req.body ?? {};
+    const userEmail = String(body.userEmail ?? '').trim().toLowerCase();
+    const userName = String(body.userName ?? '').trim();
+    const userRole = String(body.userRole ?? '').trim().toLowerCase();
+
+    if (!userEmail) {
+      return res.status(400).json({ ok: false, message: 'userEmail is required.' });
+    }
+    if (userRole !== 'student' && userRole !== 'tutor') {
+      return res.status(403).json({ ok: false, message: 'Only students and tutors can buy the Pro plan.' });
+    }
+
+    const user = await findUserByEmail(userEmail);
+    if (user?.plan === 'pro') {
+      return res.status(409).json({ ok: false, message: 'You already have a Pro plan.' });
+    }
+
+    const session = await stripe.checkout.sessions.create({
+      mode: 'payment',
+      line_items: [
+        {
+          price_data: {
+            currency: 'bdt',
+            unit_amount: PRO_PLAN_AMOUNT,
+            product_data: {
+              name: 'MentorLagbe Pro Plan',
+              description: 'Unlimited tuition posts & bookmarks — monthly',
+            },
+          },
+          quantity: 1,
+        },
+      ],
+      success_url: `${CLIENT_URL}/payment/success?session_id={CHECKOUT_SESSION_ID}`,
+      cancel_url: `${CLIENT_URL}/payment/cancel?kind=plan`,
+      customer_email: userEmail,
+      metadata: {
+        type: 'plan',
+        planName: 'Pro Monthly',
+        userEmail,
+        userName,
+        userRole,
+      },
+    });
+
+    await paymentCollection.updateOne(
+      { sessionId: session.id },
+      {
+        $set: {
+          sessionId: session.id,
+          type: 'plan',
+          planName: 'Pro Monthly',
+          userEmail,
+          userName,
+          userRole,
+          amount: PRO_PLAN_AMOUNT,
+          currency: 'bdt',
+          status: 'pending',
+          updatedAt: new Date().toISOString(),
+        },
+        $setOnInsert: { createdAt: new Date().toISOString() },
+      },
+      { upsert: true }
+    );
+
+    res.status(201).json({ ok: true, id: session.id, url: session.url });
+  } catch (err) {
+    console.error('Error creating plan checkout session:', err);
+    res.status(500).json({ ok: false, message: 'Could not start checkout.' });
+  }
+});
+
 // Verify a completed Checkout Session, record the payment and submit the application
 app.get('/payments/session/:id', async (req, res) => {
   try {
@@ -394,9 +505,13 @@ app.get('/payments/session/:id', async (req, res) => {
     }
 
     const meta = session.metadata ?? {};
+    const kind = meta.type === 'plan' ? 'plan' : 'tuition';
     const tuitionId = String(meta.tuitionId ?? '');
     const studentEmail = String(meta.studentEmail ?? session.customer_details?.email ?? '').trim().toLowerCase();
     const studentName = String(meta.studentName ?? session.customer_details?.name ?? '').trim();
+    const planName = String(meta.planName ?? 'Pro Monthly');
+    const planEmail = String(meta.userEmail ?? session.customer_details?.email ?? '').trim().toLowerCase();
+    const planUserName = String(meta.userName ?? session.customer_details?.name ?? '').trim();
 
     let tuitionDoc = null;
     if (tuitionId && ObjectId.isValid(tuitionId)) {
@@ -436,10 +551,21 @@ app.get('/payments/session/:id', async (req, res) => {
         $set: {
           sessionId: session.id,
           paymentIntentId: transactionId,
-          tuitionId,
-          tuitionTitle: String(meta.tuitionTitle ?? tuitionDoc?.title ?? ''),
-          studentEmail,
-          studentName,
+          ...(kind === 'plan'
+            ? {
+                type: 'plan',
+                planName,
+                userEmail: planEmail,
+                userName: planUserName,
+                userRole: String(meta.userRole ?? ''),
+              }
+            : {
+                type: 'tuition',
+                tuitionId,
+                tuitionTitle: String(meta.tuitionTitle ?? tuitionDoc?.title ?? ''),
+                studentEmail,
+                studentName,
+              }),
           amount: Number(session.amount_total ?? 0),
           currency: String(session.currency ?? 'bdt'),
           status: 'succeeded',
@@ -453,8 +579,16 @@ app.get('/payments/session/:id', async (req, res) => {
       { upsert: true }
     );
 
-    // Payment replaces manual approval: submit the application as accepted
-    if (tuitionDoc && studentEmail) {
+    if (kind === 'plan') {
+      // Payment successful: upgrade the buyer from "free" to "pro".
+      if (planEmail) {
+        await userCollection.updateOne(
+          { email: { $regex: `^${escapeRegex(planEmail)}$`, $options: 'i' } },
+          { $set: { plan: 'pro' } }
+        );
+      }
+    } else if (tuitionDoc && studentEmail) {
+      // Payment replaces manual approval: submit the application as accepted
       const existing = await applicationCollection.findOne({ tuitionId, studentEmail });
       if (!existing) {
         await applicationCollection.insertOne({
@@ -480,17 +614,31 @@ app.get('/payments/session/:id', async (req, res) => {
 
     res.json({
       ok: true,
-      data: {
-        status: 'paid',
-        tuitionTitle: String(meta.tuitionTitle ?? tuitionDoc?.title ?? ''),
-        amount: Number(session.amount_total ?? 0),
-        currency: String(session.currency ?? 'bdt'),
-        transactionId,
-        paidAt,
-        cardBrand,
-        cardLast4,
-        studentName,
-      },
+      data: kind === 'plan'
+        ? {
+            status: 'paid',
+            kind: 'plan',
+            planName,
+            amount: Number(session.amount_total ?? 0),
+            currency: String(session.currency ?? 'bdt'),
+            transactionId,
+            paidAt,
+            cardBrand,
+            cardLast4,
+            userName: planUserName,
+          }
+        : {
+            status: 'paid',
+            kind: 'tuition',
+            tuitionTitle: String(meta.tuitionTitle ?? tuitionDoc?.title ?? ''),
+            amount: Number(session.amount_total ?? 0),
+            currency: String(session.currency ?? 'bdt'),
+            transactionId,
+            paidAt,
+            cardBrand,
+            cardLast4,
+            studentName,
+          },
     });
   } catch (err) {
     console.error('Error verifying payment session:', err);
