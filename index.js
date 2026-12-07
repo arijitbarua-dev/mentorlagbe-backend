@@ -201,6 +201,67 @@ app.get('/users/profile', myLogger, verifyToken, async (req, res) => {
   }
 });
 
+// Update the signed-in user's own profile (name / phone / avatar image)
+app.patch('/users/profile', myLogger, verifyToken, async (req, res) => {
+  try {
+    const body = req.body ?? {};
+    const updates = {};
+
+    if (body.name !== undefined) {
+      const name = String(body.name ?? '').trim();
+      if (name.length < 2 || name.length > 80) {
+        return res.status(400).json({ ok: false, message: 'Name must be between 2 and 80 characters.' });
+      }
+      updates.name = name;
+    }
+
+    if (body.phone !== undefined) {
+      const phone = String(body.phone ?? '').trim();
+      // Optional, but when present it must look like a phone number.
+      if (phone && !/^\+?[\d\s\-().]{5,20}$/.test(phone)) {
+        return res.status(400).json({ ok: false, message: 'Please enter a valid phone number.' });
+      }
+      updates.phone = phone;
+    }
+
+    if (body.image !== undefined) {
+      const image = String(body.image ?? '').trim();
+      if (image && !/^https?:\/\/\S+$/i.test(image)) {
+        return res.status(400).json({ ok: false, message: 'Avatar must be a valid image URL.' });
+      }
+      updates.image = image;
+    }
+
+    if (Object.keys(updates).length === 0) {
+      return res.status(400).json({ ok: false, message: 'Nothing to update.' });
+    }
+
+    // `updatedAt` must stay a Date so Better Auth can keep parsing the user doc.
+    updates.updatedAt = new Date();
+
+    await userCollection.updateOne({ _id: req.user._id }, { $set: updates });
+
+    const updated = { ...req.user, ...updates };
+    res.json({
+      ok: true,
+      data: {
+        id: updated._id.toString(),
+        name: updated.name || '',
+        email: updated.email || '',
+        phone: String(updated.phone ?? ''),
+        image: String(updated.image ?? ''),
+        role: getEffectiveRole(updated),
+        plan: updated.plan === 'pro' ? 'Pro' : 'Free',
+        school: updated.school || '',
+        academicLevel: updated.academicLevel || '',
+      },
+    });
+  } catch (err) {
+    console.error('Error updating profile:', err);
+    res.status(500).json({ ok: false, message: 'Failed to update your profile.' });
+  }
+});
+
 // Create a new tuition post (defaults to pending approval)
 app.post('/tutions', myLogger, verifyToken, verifyTutor, async (req, res) => {
   try {
