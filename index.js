@@ -176,6 +176,31 @@ app.get('/users', myLogger, verifyToken, verifyAdmin, async (req, res) => {
   }
 });
 
+// Profile of the signed-in user (used by the /profile page)
+app.get('/users/profile', myLogger, verifyToken, async (req, res) => {
+  try {
+    const u = req.user;
+    res.json({
+      ok: true,
+      data: {
+        id: u._id.toString(),
+        name: u.name || '',
+        email: u.email || '',
+        phone: String(u.phone ?? ''),
+        image: String(u.image ?? ''),
+        role: getEffectiveRole(u),
+        plan: u.plan === 'pro' ? 'Pro' : 'Free',
+        school: u.school || '',
+        academicLevel: u.academicLevel || '',
+        createdAt: u.createdAt ? new Date(u.createdAt).toISOString() : '',
+      },
+    });
+  } catch (err) {
+    console.error('Error fetching profile:', err);
+    res.status(500).json({ ok: false, message: 'Failed to load your profile.' });
+  }
+});
+
 // Create a new tuition post (defaults to pending approval)
 app.post('/tutions', myLogger, verifyToken, verifyTutor, async (req, res) => {
   try {
