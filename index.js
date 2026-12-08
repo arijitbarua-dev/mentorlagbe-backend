@@ -8,7 +8,7 @@ const app = express();
 const port = process.env.PORT;
 
 // middleware
-app.use(express.json());
+app.use(express.json({ limit: '10mb' }));
 app.use(cors());
 
 const myLogger = (req, res, next) => {
@@ -38,6 +38,7 @@ const tutionCollection = database.collection("tutions");
 const applicationCollection = database.collection("applications");
 const paymentCollection = database.collection("payments");
 const bookmarkCollection = database.collection("bookmarks");
+const uploadCollection = database.collection("uploads");
 
 const stripe = new Stripe(process.env.STRIPE_SECRET_KEY);
 const CLIENT_URL = (process.env.CLIENT_URL).replace(/\/+$/, '');
@@ -85,6 +86,22 @@ function getEffectiveRole(user) {
   return String(user.role || user.accountType || 'student').toLowerCase();
 }
 
+async function getAvatarMap(emails) {
+  const unique = [...new Set(emails.map((e) => String(e ?? '').trim().toLowerCase()).filter(Boolean))];
+  if (unique.length === 0) return new Map();
+  const users = await userCollection
+    .find(
+      { email: { $in: unique.map((e) => new RegExp(`^${escapeRegex(e)}$`, 'i')) } },
+      { projection: { email: 1, image: 1 } }
+    )
+    .toArray();
+  const map = new Map();
+  for (const u of users) {
+    if (u.email && u.image) map.set(u.email.toLowerCase(), String(u.image));
+  }
+  return map;
+}
+
 function serializeTution(doc) {
   if (!doc) return null;
   return {
@@ -96,6 +113,53 @@ function serializeTution(doc) {
 
 app.get('/', (req, res) => {
   res.send('Hello World!');
+});
+
+// Store uploaded image in MongoDB as fallback when ImgBB is unavailable
+app.post('/uploads', async (req, res) => {
+  try {
+    const body = req.body ?? {};
+    const mimeType = String(body.mimeType ?? '').trim();
+    const base64 = String(body.base64 ?? '').trim();
+
+    if (!/^image\/(png|jpe?g|webp)$/.test(mimeType) || !base64) {
+      return res.status(400).json({ ok: false, message: 'Invalid image payload.' });
+    }
+
+    const result = await uploadCollection.insertOne({
+      mimeType,
+      base64,
+      createdAt: new Date().toISOString(),
+    });
+
+    const baseUrl = `${req.protocol}://${req.get('host')}`;
+    res.status(201).json({
+      ok: true,
+      url: `${baseUrl}/uploads/${result.insertedId.toString()}`,
+    });
+  } catch (err) {
+    console.error('Error storing upload:', err);
+    res.status(500).json({ ok: false, message: 'Failed to store image.' });
+  }
+});
+
+app.get('/uploads/:id', async (req, res) => {
+  try {
+    const { id } = req.params;
+    if (!ObjectId.isValid(id)) {
+      return res.status(404).send('Not found');
+    }
+    const doc = await uploadCollection.findOne({ _id: new ObjectId(id) });
+    if (!doc) {
+      return res.status(404).send('Not found');
+    }
+    res.setHeader('Content-Type', doc.mimeType || 'image/png');
+    res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+    res.send(Buffer.from(doc.base64, 'base64'));
+  } catch (err) {
+    console.error('Error serving upload:', err);
+    res.status(500).send('Failed to load image');
+  }
 });
 
 // Auth middleware: resolves the bearer token to the user in `req.user`.
@@ -155,7 +219,7 @@ const verifyAdmin = (req, res, next) => {
 app.get('/users', myLogger, verifyToken, verifyAdmin, async (req, res) => {
   try {
     const docs = await userCollection
-      .find({}, { projection: { name: 1, email: 1, role: 1, accountType: 1, plan: 1, school: 1, createdAt: 1 } })
+      .find({}, { projection: { name: 1, email: 1, image: 1, role: 1, accountType: 1, plan: 1, school: 1, createdAt: 1 } })
       .sort({ createdAt: -1 })
       .toArray();
     res.json({
@@ -164,6 +228,7 @@ app.get('/users', myLogger, verifyToken, verifyAdmin, async (req, res) => {
         id: u._id.toString(),
         name: u.name || 'User',
         email: u.email || '',
+        image: u.image ? String(u.image) : '',
         role: u.accountType === 'admin' ? 'admin' : (u.role || 'student'),
         plan: u.plan === 'pro' ? 'Pro' : 'Free',
         school: u.school || '',
@@ -323,7 +388,14 @@ app.get('/tutions', async (req, res) => {
     const status = typeof req.query.status === 'string' ? req.query.status : '';
     const filter = ALLOWED_STATUSES.has(status) ? { approvalStatus: status } : {};
     const docs = await tutionCollection.find(filter).sort({ createdAt: -1 }).toArray();
-    res.json({ ok: true, data: docs.map(serializeTution) });
+    const avatars = await getAvatarMap(docs.map((d) => d.tutorEmail));
+    res.json({
+      ok: true,
+      data: docs.map((d) => ({
+        ...serializeTution(d),
+        tutorImage: avatars.get(String(d.tutorEmail ?? '').toLowerCase()) || '',
+      })),
+    });
   } catch (err) {
     console.error('Error fetching tutions:', err);
     res.status(500).json({ ok: false, message: 'Failed to fetch tuitions.' });
@@ -341,7 +413,14 @@ app.get('/tutions/:id', async (req, res) => {
     if (!doc) {
       return res.status(404).json({ ok: false, message: 'Tuition not found.' });
     }
-    res.json({ ok: true, data: serializeTution(doc) });
+    const avatars = await getAvatarMap([doc.tutorEmail]);
+    res.json({
+      ok: true,
+      data: {
+        ...serializeTution(doc),
+        tutorImage: avatars.get(String(doc.tutorEmail ?? '').toLowerCase()) || '',
+      },
+    });
   } catch (err) {
     console.error('Error fetching tution:', err);
     res.status(500).json({ ok: false, message: 'Failed to fetch tuition.' });
@@ -392,7 +471,17 @@ app.get('/applications', myLogger, verifyToken, async (req, res) => {
       .find(filter)
       .sort({ appliedAt: -1 })
       .toArray();
-    res.json({ ok: true, data: docs.map(serializeTution) });
+    const avatars = await getAvatarMap(
+      docs.flatMap((d) => [d.studentEmail, d.tutorEmail])
+    );
+    res.json({
+      ok: true,
+      data: docs.map((d) => ({
+        ...serializeTution(d),
+        studentImage: avatars.get(String(d.studentEmail ?? '').toLowerCase()) || '',
+        tutorImage: avatars.get(String(d.tutorEmail ?? '').toLowerCase()) || '',
+      })),
+    });
   } catch (err) {
     console.error('Error fetching applications:', err);
     res.status(500).json({ ok: false, message: 'Failed to fetch applications.' });
